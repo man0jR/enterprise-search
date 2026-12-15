@@ -1,0 +1,68 @@
+
+# ==============================
+# Environment variables
+# ==============================
+.env
+.env.*
+!.env.example
+
+# ==============================
+# Python
+# ==============================
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg
+*.egg-info/
+.eggs/
+
+# ==============================
+# Virtual environments
+# ==============================
+.venv/
+venv/
+ENV/
+
+# ==============================
+# Python tooling & caches
+# ==============================
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# ==============================
+# Build artifacts
+# ==============================
+build/
+dist/
+wheels/
+
+# ==============================
+# Generated data & datasets
+# ==============================
+data/*
+!data/.gitkeep
+!data/README.md
+
+# ==============================
+# Logs
+# ==============================
+*.log
+
+# ==============================
+# Jupyter
+# ==============================
+.ipynb_checkpoints/
+
+# ==============================
+# IDE & OS
+# ==============================
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
