@@ -20,6 +20,7 @@ services:
       - phoenix_storage:/mnt/data
     environment:
       - PHOENIX_WORKING_DIR=/mnt/data
+      - PHOENIX_ENABLE_AUTH=false
     restart: unless-stopped
 
 volumes:
