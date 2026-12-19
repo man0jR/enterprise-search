@@ -30,6 +30,7 @@ ROUTER_PREDICATE_INSTRUCTIONS = """Decide whether this enterprise search query r
 Answer TRUE when the query exhibits one or more of these signals:
 - Asks multiple distinct questions or facets together (e.g., asking for policy/config details AND troubleshooting steps, or asking for both public and private rules across teams).
 - Asks for exhaustive aggregation, synthesis, or comparison across multiple documents, projects, incidents, or conflicting sources ("across all...", "what ended up approved...", "how do we handle... and what artifacts...").
+- Asks for a broad, high-level overview, summary, or overarching strategy, architecture, or themes across the company or multiple teams — even if phrased as a single short sentence.
 - Describes a technical issue, customer, or architecture indirectly without naming the exact document, team, or technical term, so query reformulation is needed to find the right documents.
 
 Answer FALSE when the query is a focused single-lookup question targeting one specific policy, parameter, event, or fact from a single document."""

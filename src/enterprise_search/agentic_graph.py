@@ -1,22 +1,15 @@
 """
-Level 4: LangGraph Agentic RAG Subgraph (Plan-and-Execute Map-Reduce + Bounded Reflection).
+Level 4 (4A + 4B): Shared LangGraph Agentic RAG Subgraph
+(Plan-and-Execute Map-Reduce + Guarded Reflection + Optional Small-to-Big Expansion).
 
-Graph Topology:
-  START
-    -> plan_subqueries (decomposes complex question into 2-3 sub-queries + original anchor)
-    -> [Send("retrieve_subquery", ...)]  <-- Dynamic parallel Map-Reduce fan-out
-    -> dedup_and_rerank (merges pooled chunks via reducer + GPT6LunaReranker Top-N)
-    -> (conditional: retry_count < max_retries?)
-         ├─ yes -> reflect_coverage (checks if any facet lacks evidence)
-         │          ├─ missing facets -> [Send("retrieve_subquery", ...)] (bounded 1x cycle)
-         │          └─ sufficient     -> generate_answer
-         └─ no  -> generate_answer
-    -> END
-
-Why native `AsyncOpenAI` inside LangGraph nodes instead of `ChatOpenAI`?
-  - Keeps 100% parity with L1–L3 OpenAI calls, strict schemas, and `GPT6LunaReranker`.
-  - Avoids Arize Phoenix token double-counting when `LangChainInstrumentor` (graph nodes)
-    and `OpenAIInstrumentor` (SDK calls) run together.
+Backward Compatibility:
+  - L4A calls `build_agentic_rag_graph(...)` with defaults:
+      enable_context_expansion=False, reflection_min_score=0.0
+    -> Compiles the exact original L4A graph and L1-L3 prompt/citation behavior.
+  - L4B enables:
+      enable_context_expansion=True, enc=enc, reflection_min_score=0.40
+    -> Adds `expand_context`, skips reflection below 0.40, supports seeded candidates
+       from Fast-Path escalation, and switches generation to `[S1]` tags.
 """
 
 import json
@@ -30,7 +23,21 @@ from langgraph.types import RetryPolicy, Send
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
 from opentelemetry import trace
 from qdrant_client import AsyncQdrantClient, models
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential_jitter,
+)
+import tiktoken
 
+from enterprise_search.context_builder import (
+    DEFAULT_CONTEXT_TOKEN_BUDGET,
+    SYSTEM_PROMPT_L4B,
+    AssembledContext,
+    expand_and_format_context,
+    resolve_source_citations,
+)
 from enterprise_search.observability import record_retrieved_documents
 from enterprise_search.rag_l1 import (
     DEFAULT_GENERATOR_MODEL,
@@ -42,23 +49,20 @@ from enterprise_search.rag_l1 import (
     format_context,
 )
 from enterprise_search.rag_l2 import COLLECTION_NAME
-from enterprise_search.reranker import GPT6LunaReranker, Reranker
+from enterprise_search.reranker import Reranker
+
 
 # ---------------------------------------------------------------------------
-# 1. Typed Graph State Schemas (Main State + Map-Reduce Worker Input)
+# 1. Typed Graph State Schemas (Backward-Compatible L4A Base + Optional L4B Keys)
 # ---------------------------------------------------------------------------
 class SubqueryWorkerInput(TypedDict):
-    """Private input payload passed to each dynamically fanned-out `retrieve_subquery` worker.
-
-    Notice how LangGraph `Send()` lets worker nodes take a narrow schema that differs
-    from the full graph state, while still writing back into shared reducer keys.
-    """
+    """Private input payload passed to each dynamically fanned-out retrieval worker."""
 
     subquery: str
 
 
-class AgenticRAGState(TypedDict):
-    # Static inputs for this query
+class _AgenticRAGStateBase(TypedDict):
+    # Static inputs
     question: str
     max_retries: int
 
@@ -69,11 +73,7 @@ class AgenticRAGState(TypedDict):
     reflection_triggered: bool
     followup_subqueries: list[str]
 
-    # MAP-REDUCE REDUCER KEY:
-    # Multiple parallel `retrieve_subquery` workers AND the optional Pass-2 retry wave
-    # all return `{"raw_candidates": [...]}`. `Annotated[list, operator.add]` tells
-    # LangGraph to APPEND every worker's chunks together instead of overwriting them,
-    # guaranteeing Pass-1 discoveries are never lost if Pass-2 runs.
+    # Map-Reduce reducer: appends chunks from all parallel workers & Pass-2 retries
     raw_candidates: Annotated[list[RetrievedChunk], operator.add]
 
     # Deduplicated / reranked outputs
@@ -85,7 +85,7 @@ class AgenticRAGState(TypedDict):
     retrieved_doc_ids: list[str]
     cited_doc_ids: list[str]
 
-    # Timing & token accumulators (using `operator.add` so parallel/looped nodes sum cleanly)
+    # Timing & token accumulators
     embed_ms: Annotated[float, operator.add]
     qdrant_ms: Annotated[float, operator.add]
     rerank_ms: Annotated[float, operator.add]
@@ -95,8 +95,19 @@ class AgenticRAGState(TypedDict):
     completion_tokens: int
 
 
+class AgenticRAGState(_AgenticRAGStateBase, total=False):
+    """Extends base state with optional L4B keys so L4A's initial_state stays valid."""
+
+    # Set True when escalated from Fast Path (original query already retrieved & seeded)
+    skip_original_anchor: bool
+    reflection_skipped_low_score: bool
+    assembled_context: AssembledContext | None
+    invalid_citation_tags: int
+    expand_ms: float
+
+
 # ---------------------------------------------------------------------------
-# 2. Strict JSON Schemas for Planner & Coverage Grader
+# 2. Strict JSON Schemas & Shared L4B Generation Helper
 # ---------------------------------------------------------------------------
 PLANNER_SYSTEM_PROMPT = """You are a query planning specialist for Redwood Inference's internal enterprise search (Slack, Confluence, Jira, Linear, GitHub, Gmail, Google Drive, HubSpot, Fireflies).
 
@@ -163,8 +174,43 @@ REFLECTION_SCHEMA = {
 }
 
 
+@retry(
+    retry=retry_if_exception_type((RateLimitError, APITimeoutError, APIConnectionError)),
+    wait=wait_exponential_jitter(initial=1.0, max=20.0),
+    stop=stop_after_attempt(5),
+    reraise=True,
+)
+async def generate_answer_l4b(
+    openai_client: AsyncOpenAI,
+    model: str,
+    question: str,
+    context_str: str,
+) -> tuple[str, int, int]:
+    """Shared generator for L4B (used by BOTH Fast Path and LangGraph Path)."""
+    user_prompt = (
+        f"Context:\n{context_str}\n\n"
+        f"Question: {question}\n\n"
+        f"Answer (with inline [S1], [S2] source citations):"
+    )
+    kwargs: dict = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT_L4B},
+            {"role": "user", "content": user_prompt},
+        ],
+        "reasoning_effort": "low"
+    }
+
+
+    resp = await openai_client.chat.completions.create(**kwargs)
+    raw_answer = (resp.choices[0].message.content or "").strip()
+    prompt_toks = resp.usage.prompt_tokens if resp.usage else 0
+    completion_toks = resp.usage.completion_tokens if resp.usage else 0
+    return raw_answer, prompt_toks, completion_toks
+
+
 # ---------------------------------------------------------------------------
-# 3. Graph Factory (Injects Async Clients via Closure -> State Stays Pure)
+# 3. Single Shared Graph Factory (Configurable for L4A and L4B)
 # ---------------------------------------------------------------------------
 def build_agentic_rag_graph(
     openai_client: AsyncOpenAI,
@@ -178,12 +224,16 @@ def build_agentic_rag_graph(
     top_n: int = 10,
     gen_model: str = DEFAULT_GENERATOR_MODEL,
     planner_model: str = "gpt-6-luna",
+    # --- Optional L4B Upgrades (defaults preserve exact L4A behavior) ---
+    enable_context_expansion: bool = False,
+    enc: tiktoken.Encoding | None = None,
+    max_context_tokens: int = DEFAULT_CONTEXT_TOKEN_BUDGET,
+    reflection_min_score: float = 0.0,
 ):
-    """Compile and return the Level 4 LangGraph Agentic RAG workflow."""
+    """Compile and return the LangGraph Agentic RAG workflow."""
+    if enable_context_expansion and enc is None:
+        raise ValueError("`enc` (tiktoken.Encoding) is required when enable_context_expansion=True.")
 
-    # Per-node fault tolerance: LangGraph retries ONLY transient network/API errors
-    # on the specific failing worker node (not healthy parallel siblings), while
-    # failing fast on ValueError/TypeError bugs.
     transient_retry = RetryPolicy(
         initial_interval=1.0,
         backoff_factor=2.0,
@@ -215,17 +265,25 @@ def build_agentic_rag_graph(
         data = json.loads(resp.choices[0].message.content or '{"subqueries": []}')
         planned = [q.strip() for q in data.get("subqueries", []) if q.strip()][:3]
 
-        # SAFETY ANCHOR:
-        # Always include the original user question alongside the decomposed sub-queries
-        # (deduplicated case-insensitively). That guarantees decomposition can only ADD
-        # recall and never accidentally erase a literal keyword from the user's prompt.
-        seen_lower: set[str] = set()
+        # When escalated from Fast Path (`skip_original_anchor=True`), the original
+        # query's Hybrid@50 candidates are already seeded in `raw_candidates`, so we
+        # skip re-running the original text and fan out ONLY new decomposed queries.
+        already_lower = {q.lower() for q in state["all_subqueries"]}
+        seeds = (
+            planned
+            if state.get("skip_original_anchor", False)
+            else [state["question"], *planned]
+        )
         merged_queries: list[str] = []
-        for q in [state["question"], *planned]:
+        for q in seeds:
             key = q.lower()
-            if key not in seen_lower:
-                seen_lower.add(key)
+            if key not in already_lower:
+                already_lower.add(key)
                 merged_queries.append(q)
+
+        # Fallback guard so Send() fan-out is never empty
+        if not merged_queries:
+            merged_queries = [state["question"]]
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return {
@@ -241,7 +299,7 @@ def build_agentic_rag_graph(
             for q in state["pending_subqueries"]
         ]
 
-    # --- Node 2: Parallel Hybrid Retrieval Worker (runs once per sub-query) ---
+    # --- Node 2: Parallel Hybrid Retrieval Worker ---
     async def retrieve_subquery(worker_state: SubqueryWorkerInput) -> dict:
         subquery = worker_state["subquery"]
 
@@ -298,18 +356,10 @@ def build_agentic_rag_graph(
                 ],
             )
         q_ms = (time.perf_counter() - t1) * 1000.0
+        return {"raw_candidates": chunks, "embed_ms": e_ms, "qdrant_ms": q_ms}
 
-        return {
-            "raw_candidates": chunks,
-            "embed_ms": e_ms,
-            "qdrant_ms": q_ms,
-        }
-
-    # --- Node 3: Reduce — Deduplicate Pooled Chunks & Rerank Once ---
+    # --- Node 3: Reduce — Deduplicate Pooled Chunks & Rerank ---
     async def dedup_and_rerank(state: AgenticRAGState) -> dict:
-        # Merge duplicate chunks returned across multiple sub-queries.
-        # Chunks retrieved independently by multiple sub-queries get a small
-        # consensus boost before slicing to `max_rerank_pool` for reranking.
         by_point: dict[str, RetrievedChunk] = {}
         hit_counts: dict[str, int] = {}
         for ch in state["raw_candidates"]:
@@ -366,11 +416,26 @@ def build_agentic_rag_graph(
             "rerank_ms": rr_ms,
         }
 
-    # --- Conditional Edge 2: Skip reflection once max_retries is exhausted ---
+    # Post-retrieval destination depends on whether L4B expansion is enabled
+    post_retrieval_node = "expand_context" if enable_context_expansion else "generate_answer"
+
+    # --- Conditional Edge 2: Guarded Reflection Check ---
     def after_rerank(state: AgenticRAGState) -> str:
-        if state["retry_count"] < state["max_retries"]:
-            return "reflect_coverage"
-        return "generate_answer"
+        if state["retry_count"] >= state["max_retries"]:
+            return post_retrieval_node
+
+        # L4B guard: skip reflection if top-1 score is below `reflection_min_score`
+        # (disabled in L4A where `reflection_min_score == 0.0`).
+        if reflection_min_score > 0.0:
+            top1_score = state["reranked_chunks"][0].score if state["reranked_chunks"] else 0.0
+            if top1_score < reflection_min_score:
+                return "skip_reflection_low_score"
+
+        return "reflect_coverage"
+
+    async def skip_reflection_low_score(state: AgenticRAGState) -> dict:
+        """Marker node so low-score skips are explicitly visible in Arize Phoenix traces."""
+        return {"reflection_skipped_low_score": True}
 
     # --- Node 4: Bounded Reflection / Coverage Audit ---
     async def reflect_coverage(state: AgenticRAGState) -> dict:
@@ -383,7 +448,6 @@ def build_agentic_rag_graph(
             + f"\n\nCurrent Top-{len(state['reranked_chunks'])} Retrieved Chunks:\n"
             + context_preview
         )
-
         resp = await openai_client.chat.completions.create(
             model=planner_model,
             reasoning_effort="none",
@@ -423,17 +487,58 @@ def build_agentic_rag_graph(
             "plan_reflect_ms": elapsed_ms,
         }
 
-    # --- Conditional Edge 3: Either loop back via Send() OR synthesize ---
+    # --- Conditional Edge 3: Loop back via Send() OR proceed to expansion/generation ---
     def after_reflection(state: AgenticRAGState) -> list[Send] | str:
         if state["pending_subqueries"]:
             return [
                 Send("retrieve_subquery", {"subquery": q})
                 for q in state["pending_subqueries"]
             ]
-        return "generate_answer"
+        return post_retrieval_node
 
-    # --- Node 5: Final Synthesis (Exact same prompt & generator as L1–L3) ---
+    # --- Optional Node 5 (L4B): Small-to-Big Context Reconstruction ---
+    async def expand_context(state: AgenticRAGState) -> dict:
+        assert enc is not None
+        assembled = await expand_and_format_context(
+            reranked_chunks=state["reranked_chunks"],
+            qdrant=qdrant,
+            enc=enc,
+            tracer=tracer,
+            max_context_tokens=max_context_tokens,
+        )
+        return {
+            "assembled_context": assembled,
+            "expand_ms": assembled.expand_ms,
+        }
+
+    # --- Final Node: Synthesis (L4B `[S1]` tags if expansion enabled, else L4A behavior) ---
     async def generate_answer(state: AgenticRAGState) -> dict:
+        if enable_context_expansion:
+            assembled = state["assembled_context"]
+            assert assembled is not None
+            t0 = time.perf_counter()
+            raw_answer, prompt_toks, completion_toks = await generate_answer_l4b(
+                openai_client=openai_client,
+                model=gen_model,
+                question=state["question"],
+                context_str=assembled.formatted_context,
+            )
+            gen_ms = (time.perf_counter() - t0) * 1000.0
+            resolved_answer, cited_doc_ids, invalid_tags = resolve_source_citations(
+                raw_answer=raw_answer,
+                source_tag_to_doc_id=assembled.source_tag_to_doc_id,
+            )
+            return {
+                "answer": resolved_answer,
+                "retrieved_doc_ids": assembled.retrieved_doc_ids,
+                "cited_doc_ids": cited_doc_ids,
+                "invalid_citation_tags": invalid_tags,
+                "generate_ms": gen_ms,
+                "prompt_tokens": prompt_toks,
+                "completion_tokens": completion_toks,
+            }
+
+        # L4A default path (untouched behavior)
         chunks = state["reranked_chunks"]
         context_str = (
             format_context(chunks)
@@ -448,7 +553,6 @@ def build_agentic_rag_graph(
             context_str=context_str,
         )
         gen_ms = (time.perf_counter() - t0) * 1000.0
-
         return {
             "answer": answer,
             "retrieved_doc_ids": extract_unique_doc_ids(chunks),
@@ -465,7 +569,10 @@ def build_agentic_rag_graph(
     builder.add_node("plan_subqueries", plan_subqueries, retry_policy=transient_retry)
     builder.add_node("retrieve_subquery", retrieve_subquery, retry_policy=transient_retry)
     builder.add_node("dedup_and_rerank", dedup_and_rerank, retry_policy=transient_retry)
+    builder.add_node("skip_reflection_low_score", skip_reflection_low_score)
     builder.add_node("reflect_coverage", reflect_coverage, retry_policy=transient_retry)
+    if enable_context_expansion:
+        builder.add_node("expand_context", expand_context, retry_policy=transient_retry)
     builder.add_node("generate_answer", generate_answer, retry_policy=transient_retry)
 
     builder.add_edge(START, "plan_subqueries")
@@ -474,13 +581,20 @@ def build_agentic_rag_graph(
     builder.add_conditional_edges(
         "dedup_and_rerank",
         after_rerank,
-        {"reflect_coverage": "reflect_coverage", "generate_answer": "generate_answer"},
+        {
+            "reflect_coverage": "reflect_coverage",
+            "skip_reflection_low_score": "skip_reflection_low_score",
+            post_retrieval_node: post_retrieval_node,
+        },
     )
+    builder.add_edge("skip_reflection_low_score", post_retrieval_node)
     builder.add_conditional_edges(
         "reflect_coverage",
         after_reflection,
-        ["retrieve_subquery", "generate_answer"],
+        ["retrieve_subquery", post_retrieval_node],
     )
+    if enable_context_expansion:
+        builder.add_edge("expand_context", "generate_answer")
     builder.add_edge("generate_answer", END)
 
     return builder.compile()
