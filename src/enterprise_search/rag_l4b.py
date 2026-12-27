@@ -8,8 +8,8 @@ Responsibilities of this module ONLY:
      - Else: escalate into the shared `agentic_graph`, seeding Stage-1 candidates
   3. On `complex`: invoke the shared `agentic_graph` directly
 """
-
-from dataclasses import dataclass
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 import json
 import time
 
@@ -19,9 +19,11 @@ from opentelemetry import trace
 from qdrant_client import AsyncQdrantClient, models
 import tiktoken
 
-from enterprise_search.agentic_graph import AgenticRAGState, generate_answer_l4b
+from enterprise_search.agentic_graph import AgenticRAGState, generate_answer_l4b, generate_answer_l4b_stream
 from enterprise_search.context_builder import (
     DEFAULT_CONTEXT_TOKEN_BUDGET,
+    AssembledContext,
+    AssembledDocument,
     expand_and_format_context,
     resolve_source_citations,
 )
@@ -57,6 +59,7 @@ class Level4BDiagnostics:
     full_doc_count: int
     fallback_chunk_doc_count: int
     invalid_citation_tags: int
+    assembled_documents: list[AssembledDocument] = field(default_factory=list)
 
 
 async def _fast_retrieve_and_rerank(
@@ -271,6 +274,7 @@ async def answer_question_l4b(
                     full_doc_count=assembled.full_doc_count,
                     fallback_chunk_doc_count=assembled.fallback_chunk_doc_count,
                     invalid_citation_tags=invalid_tags,
+                    assembled_documents=assembled.documents,
                 )
                 return rag_res, diag
 
@@ -364,5 +368,261 @@ async def answer_question_l4b(
             full_doc_count=assembled.full_doc_count,
             fallback_chunk_doc_count=assembled.fallback_chunk_doc_count,
             invalid_citation_tags=final_state.get("invalid_citation_tags", 0),
+            assembled_documents=assembled.documents,
         )
         return rag_res, diag
+
+def serialize_sources(documents: list[AssembledDocument]) -> list[dict]:
+    """Convert assembled context documents into clean JSON-safe source metadata."""
+    return [
+        {
+            "source_id": d.source_tag,
+            "doc_id": d.doc_id,
+            "title": d.title,
+            "source_type": d.source_type,
+            "score": round(d.top_score, 4),
+            "mode": d.mode,
+            "included_chunks": d.included_chunks,
+            "total_chunks": d.total_chunks,
+        }
+        for d in documents
+    ]
+
+
+async def stream_question_l4b(
+    question: str,
+    router: DecisionsQueryRouter,
+    retrieval_graph,
+    openai_client: AsyncOpenAI,
+    qdrant: AsyncQdrantClient,
+    bm25_model: SparseTextEmbedding,
+    reranker: Reranker,
+    enc: tiktoken.Encoding,
+    tracer: trace.Tracer,
+    fast_prefetch_k: int = 100,
+    fast_candidate_k: int = 50,
+    fast_top_n: int = 10,
+    escalation_threshold: float = 0.80,
+    max_context_tokens: int = DEFAULT_CONTEXT_TOKEN_BUDGET,
+    max_retries: int = 1,
+    model: str = DEFAULT_GENERATOR_MODEL,
+    metadata: dict | None = None,
+) -> AsyncIterator[dict]:
+    """Execute Level 4B end-to-end while yielding typed progress, source, and token events.
+
+    Event sequence (Option A — live `[S1]` token streaming):
+      1. `{"event": "status",  "data": {"stage": "routing", ...}}`
+      2. `{"event": "status",  "data": {"stage": "routed" | "retrieving" | <node>, ...}}`
+      3. `{"event": "sources", "data": {"sources": [...]}}`  <-- emitted right before tokens!
+      4. `{"event": "token",   "data": {"delta": "..."}}`    <-- live OpenAI stream deltas
+      5. `{"event": "done",    "data": {...}}`               <-- verified citations + latency
+    """
+    t_total_start = time.perf_counter()
+
+    with tracer.start_as_current_span("tiered_rag_l4b_stream") as root_span:
+        root_span.set_attribute("openinference.span.kind", "CHAIN")
+        root_span.set_attribute("input.value", question)
+        if metadata:
+            root_span.set_attribute("metadata", json.dumps(metadata, ensure_ascii=False))
+
+        # 1. Upfront Decisions API Routing
+        yield {"event": "status", "data": {"stage": "routing", "message": "Classifying query complexity..."}}
+        routing = await router.route(question=question, tracer=tracer)
+        root_span.set_attribute("tiered_rag.initial_route", routing.route)
+        root_span.set_attribute("tiered_rag.router_probability", routing.probability)
+        yield {
+            "event": "status",
+            "data": {
+                "stage": "routed",
+                "route": routing.route,
+                "probability": round(routing.probability, 4),
+            },
+        }
+
+        final_route = routing.route
+        fast_top1: float | None = None
+        seed_candidates: list[RetrievedChunk] = []
+        assembled: AssembledContext | None = None
+        subqueries: list[str] = []
+        reflection_triggered = False
+
+        embed_ms = 0.0
+        qdrant_ms = 0.0
+        rerank_ms = 0.0
+        plan_reflect_ms = 0.0
+        expand_ms = 0.0
+
+        # 2A. Fast Path (with Low-Confidence Escalation Gate)
+        if routing.route == "simple":
+            yield {"event": "status", "data": {"stage": "retrieving", "message": "Searching enterprise index..."}}
+            candidates, reranked, e_ms, q_ms, rr_ms = await _fast_retrieve_and_rerank(
+                question=question,
+                openai_client=openai_client,
+                qdrant=qdrant,
+                bm25_model=bm25_model,
+                reranker=reranker,
+                tracer=tracer,
+                prefetch_k=fast_prefetch_k,
+                candidate_k=fast_candidate_k,
+                top_n=fast_top_n,
+            )
+            embed_ms, qdrant_ms, rerank_ms = e_ms, q_ms, rr_ms
+            fast_top1 = reranked[0].score if reranked else 0.0
+            root_span.set_attribute("tiered_rag.fast_top1_score", fast_top1)
+
+            if fast_top1 >= escalation_threshold:
+                yield {"event": "status", "data": {"stage": "expanding_context", "message": "Reconstructing full source documents..."}}
+                assembled = await expand_and_format_context(
+                    reranked_chunks=reranked,
+                    qdrant=qdrant,
+                    enc=enc,
+                    tracer=tracer,
+                    max_context_tokens=max_context_tokens,
+                )
+                expand_ms = assembled.expand_ms
+            else:
+                final_route = "escalated"
+                seed_candidates = candidates
+                yield {
+                    "event": "status",
+                    "data": {
+                        "stage": "escalated",
+                        "message": "Low initial confidence — escalating to multi-step retrieval...",
+                        "fast_top1_score": round(fast_top1, 4),
+                    },
+                }
+
+        # 2B. Complex or Escalated Path (Stream LangGraph Node Updates via `stop_after_expand` graph)
+        if assembled is None:
+            initial_state: AgenticRAGState = {
+                "question": question,
+                "max_retries": max_retries,
+                "skip_original_anchor": final_route == "escalated",
+                "pending_subqueries": [],
+                "all_subqueries": [question] if final_route == "escalated" else [],
+                "retry_count": 0,
+                "reflection_triggered": False,
+                "reflection_skipped_low_score": False,
+                "followup_subqueries": [],
+                "raw_candidates": seed_candidates,
+                "stage1_doc_ids": [],
+                "reranked_chunks": [],
+                "assembled_context": None,
+                "answer": "",
+                "retrieved_doc_ids": [],
+                "cited_doc_ids": [],
+                "invalid_citation_tags": 0,
+                "embed_ms": embed_ms,
+                "qdrant_ms": qdrant_ms,
+                "rerank_ms": rerank_ms,
+                "plan_reflect_ms": 0.0,
+                "expand_ms": 0.0,
+                "generate_ms": 0.0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+            }
+
+            final_state = initial_state
+            # `stream_mode=["updates", "values"]` gives us real-time node progress events
+            # (`updates`) AND the reducer-merged state (`values`) with zero manual reducer glue.
+            async for mode, payload in retrieval_graph.astream(
+                initial_state,
+                stream_mode=["updates", "values"],
+                config={"recursion_limit": 25},
+            ):
+                if mode == "values":
+                    final_state = payload
+                elif mode == "updates":
+                    for node_name, node_out in payload.items():
+                        status_data: dict = {"stage": node_name}
+                        if node_name == "plan_subqueries":
+                            status_data["subqueries"] = node_out.get("pending_subqueries", [])
+                        elif node_name == "reflect_coverage":
+                            status_data["reflection_triggered"] = bool(
+                                node_out.get("reflection_triggered", False)
+                            )
+                            if node_out.get("followup_subqueries"):
+                                status_data["followup_subqueries"] = node_out["followup_subqueries"]
+                        yield {"event": "status", "data": status_data}
+
+            assembled = final_state["assembled_context"]
+            assert assembled is not None
+            subqueries = final_state["all_subqueries"]
+            reflection_triggered = final_state["reflection_triggered"]
+            embed_ms = final_state["embed_ms"]
+            qdrant_ms = final_state["qdrant_ms"]
+            rerank_ms = final_state["rerank_ms"]
+            plan_reflect_ms = final_state["plan_reflect_ms"]
+            expand_ms = final_state.get("expand_ms", 0.0)
+
+        # 3. Emit `sources` map BEFORE token streaming starts so UIs can render live `[S1]` badges
+        sources_payload = serialize_sources(assembled.documents)
+        yield {
+            "event": "sources",
+            "data": {
+                "sources": sources_payload,
+                "context_tokens": assembled.total_tokens,
+            },
+        }
+
+        # 4. Stream Live Tokens from `gpt-6-luna`
+        yield {"event": "status", "data": {"stage": "generating", "message": "Synthesizing answer..."}}
+        t_gen = time.perf_counter()
+        raw_parts: list[str] = []
+        prompt_toks = 0
+        completion_toks = 0
+
+        async for delta, p_tok, c_tok in generate_answer_l4b_stream(
+            openai_client=openai_client,
+            model=model,
+            question=question,
+            context_str=assembled.formatted_context,
+        ):
+            if delta is not None:
+                raw_parts.append(delta)
+                yield {"event": "token", "data": {"delta": delta}}
+            else:
+                prompt_toks = p_tok
+                completion_toks = c_tok
+
+        gen_ms = (time.perf_counter() - t_gen) * 1000.0
+        raw_answer = "".join(raw_parts).strip()
+
+        # 5. Deterministic Citation Verification + Final `done` Payload
+        resolved_answer, cited_doc_ids, invalid_tags = resolve_source_citations(
+            raw_answer=raw_answer,
+            source_tag_to_doc_id=assembled.source_tag_to_doc_id,
+        )
+        cited_set = set(cited_doc_ids)
+        verified_citations = [s for s in sources_payload if s["doc_id"] in cited_set]
+        total_ms = (time.perf_counter() - t_total_start) * 1000.0
+
+        root_span.set_attribute("tiered_rag.final_route", final_route)
+        root_span.set_attribute("output.value", resolved_answer)
+
+        yield {
+            "event": "done",
+            "data": {
+                "answer": raw_answer,
+                "resolved_answer": resolved_answer,
+                "route": final_route,
+                "router_probability": round(routing.probability, 4),
+                "subqueries": subqueries,
+                "reflection_triggered": reflection_triggered,
+                "citations": verified_citations,
+                "invalid_citation_tags_stripped": invalid_tags,
+                "context_tokens": assembled.total_tokens,
+                "prompt_tokens": prompt_toks,
+                "completion_tokens": completion_toks,
+                "latency_ms": {
+                    "router": round(routing.latency_ms, 1),
+                    "embed": round(embed_ms, 1),
+                    "qdrant": round(qdrant_ms, 1),
+                    "rerank": round(rerank_ms, 1),
+                    "plan_reflect": round(plan_reflect_ms, 1),
+                    "expand": round(expand_ms, 1),
+                    "generate": round(gen_ms, 1),
+                    "total": round(total_ms, 1),
+                },
+            },
+        }

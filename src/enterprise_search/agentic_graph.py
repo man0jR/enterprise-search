@@ -51,6 +51,7 @@ from enterprise_search.rag_l1 import (
 from enterprise_search.rag_l2 import COLLECTION_NAME
 from enterprise_search.reranker import Reranker
 
+from collections.abc import AsyncIterator
 
 # ---------------------------------------------------------------------------
 # 1. Typed Graph State Schemas (Backward-Compatible L4A Base + Optional L4B Keys)
@@ -209,6 +210,48 @@ async def generate_answer_l4b(
     return raw_answer, prompt_toks, completion_toks
 
 
+async def generate_answer_l4b_stream(
+    openai_client: AsyncOpenAI,
+    model: str,
+    question: str,
+    context_str: str,
+) -> AsyncIterator[tuple[str | None, int, int]]:
+    """Stream answer deltas from `gpt-6-luna` for SSE endpoints.
+
+    Yields `(delta_text, prompt_tokens, completion_tokens)`:
+      - Token chunks yield `(delta, 0, 0)`.
+      - The final usage chunk (`stream_options={"include_usage": True}`) has an empty
+        `choices` list and yields `(None, prompt_tokens, completion_tokens)`.
+    """
+    user_prompt = (
+        f"Context:\n{context_str}\n\n"
+        f"Question: {question}\n\n"
+        f"Answer (with inline [S1], [S2] source citations):"
+    )
+    stream = await openai_client.chat.completions.create(
+        model=model,
+        reasoning_effort="low",
+        stream=True,
+        stream_options={"include_usage": True},
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT_L4B},
+            {"role": "user", "content": user_prompt},
+        ],
+    )
+    async for chunk in stream:
+        # Guard against the final usage-only chunk where `chunk.choices == []`.
+        if chunk.choices:
+            delta = chunk.choices[0].delta.content
+            if delta:
+                yield delta, 0, 0
+        if chunk.usage:
+            yield (
+                None,
+                int(chunk.usage.prompt_tokens or 0),
+                int(chunk.usage.completion_tokens or 0),
+            )
+
+
 # ---------------------------------------------------------------------------
 # 3. Single Shared Graph Factory (Configurable for L4A and L4B)
 # ---------------------------------------------------------------------------
@@ -229,11 +272,14 @@ def build_agentic_rag_graph(
     enc: tiktoken.Encoding | None = None,
     max_context_tokens: int = DEFAULT_CONTEXT_TOKEN_BUDGET,
     reflection_min_score: float = 0.0,
+    stop_after_expand: bool = False,
 ):
     """Compile and return the LangGraph Agentic RAG workflow."""
     if enable_context_expansion and enc is None:
         raise ValueError("`enc` (tiktoken.Encoding) is required when enable_context_expansion=True.")
-
+    if stop_after_expand and not enable_context_expansion:
+        raise ValueError("`stop_after_expand=True` requires `enable_context_expansion=True`.")
+    
     transient_retry = RetryPolicy(
         initial_interval=1.0,
         backoff_factor=2.0,
@@ -573,7 +619,8 @@ def build_agentic_rag_graph(
     builder.add_node("reflect_coverage", reflect_coverage, retry_policy=transient_retry)
     if enable_context_expansion:
         builder.add_node("expand_context", expand_context, retry_policy=transient_retry)
-    builder.add_node("generate_answer", generate_answer, retry_policy=transient_retry)
+    if not stop_after_expand:
+        builder.add_node("generate_answer", generate_answer, retry_policy=transient_retry)
 
     builder.add_edge(START, "plan_subqueries")
     builder.add_conditional_edges("plan_subqueries", fan_out_retrieve, ["retrieve_subquery"])
@@ -593,8 +640,11 @@ def build_agentic_rag_graph(
         after_reflection,
         ["retrieve_subquery", post_retrieval_node],
     )
-    if enable_context_expansion:
-        builder.add_edge("expand_context", "generate_answer")
-    builder.add_edge("generate_answer", END)
+    if stop_after_expand:
+        builder.add_edge("expand_context", END)
+    else:
+        if enable_context_expansion:
+            builder.add_edge("expand_context", "generate_answer")
+        builder.add_edge("generate_answer", END)
 
     return builder.compile()
